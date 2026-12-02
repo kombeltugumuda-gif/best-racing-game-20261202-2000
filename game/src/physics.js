@@ -1,123 +1,136 @@
-// Car physics and race progress. One car is a point with a heading and a
-// speed; steering turns the heading, throttle moves it forward, and the
-// track decides what the ground under it costs. Lap progress is the
-// unwrapped distance along the centreline, so crossing the start/finish
-// line is just the progress passing a multiple of the track length.
+// Arcade car physics: one forward speed plus a sideways slide, so a
+// handbrake turn throws the tail out, grass drags, and cars can bump
+// each other without any of it ever feeling like a spreadsheet.
 
-import { OFFTRACK, STEP } from './config.js';
+import { TRACK_WIDTH } from './config.js';
+import { nearestS, pointAt } from './track.js';
 
-/** A car's live state, created by createCar. */
-export function createCar(spec, x, y, angle) {
+export function makeCar(def, name, isPlayer) {
   return {
-    spec,
-    x,
-    y,
-    angle,
-    speed: 0,
-    // Unwrapped progress along the centreline (metres); the grid starts
-    // behind the line, so the first crossing starts lap 1.
-    progress: 0,
-    lastIndex: 0,
-    // Start-line crossings: the first one starts lap 1, the next ones close
-    // laps. lapsDone counts closed laps only.
-    crossings: 0,
-    lapsDone: 0,
-    lapStartTime: 0,
+    def,
+    name,
+    isPlayer: !!isPlayer,
+    x: 0,
+    y: 0,
+    angle: 0,
+    speed: 0, // m/s along the heading
+    slide: 0, // m/s sideways (drift)
+    steerVis: 0,
+    sIndex: 0, // nearest centreline sample, for lap math
+    distOff: 0, // metres from the centreline
+    progress: 0, // unwrapped lap distance, grows every lap
+    lap: 0,
+    lapStart: 0, // race clock when this lap started
     lapTimes: [],
-    bestLap: Infinity,
     finished: false,
     finishTime: 0,
-    // Drift state: how sideways the car is travelling, for smoke and marks.
-    slip: 0,
+    lastLapMs: 0,
     offTrack: false,
-    // Visual wobble for the speed readout; not physics.
-    steerVis: 0,
+    drifting: false,
+    smoke: 0,
   };
 }
 
-/**
- * Advance one car one fixed step. `drive` is { throttle: -1..1, steer: -1..1,
- * handbrake: bool }. Returns events: { drifted, scraped } for sound/marks.
- */
-export function stepCar(car, track, drive, dt) {
-  const spec = car.spec;
-  const near = track.nearest(car.x, car.y);
-  car.offTrack = !near.onTrack;
+export function placeOnGrid(car, track, slot, slots) {
+  const start = pointAt(track, -14 - Math.floor(slot / 2) * 42);
+  const side = slot % 2 === 0 ? -1 : 1;
+  const nx = Math.cos(start.angle + Math.PI / 2) * side * (TRACK_WIDTH / 4);
+  const ny = Math.sin(start.angle + Math.PI / 2) * side * (TRACK_WIDTH / 4);
+  car.x = start.x + nx;
+  car.y = start.y + ny;
+  car.angle = start.angle;
+  car.speed = 0;
+  car.slide = 0;
+  car.sIndex = start.index;
+  car.progress = -14 - Math.floor(slot / 2) * 42;
+  car.lap = 0;
+  car.lapTimes = [];
+  car.finished = false;
+  car.finishTime = 0;
+}
 
-  // Unwrap the centreline index into continuous progress.
-  let deltaIndex = near.index - car.lastIndex;
-  if (deltaIndex > track.count / 2) deltaIndex -= track.count;
-  if (deltaIndex < -track.count / 2) deltaIndex += track.count;
-  car.lastIndex = near.index;
-  const sPerSample = track.length / track.count;
-  car.progress += deltaIndex * sPerSample;
+// One physics step. Input: {throttle 0..1, brake 0..1, steer -1..1,
+// handbrake bool}. Returns nothing; the car is mutated in place.
+//
+// Lap progress is advanced by the car's own forward travel, projected
+// onto the centreline heading — never by snapping to the nearest
+// sample, which would hand a car on the inside of a bend free metres
+// at the start line.
+export function stepCar(car, input, dt, track) {
+  const def = car.def;
+  const ox = car.x;
+  const oy = car.y;
+  const grip = car.offTrack ? def.grip * 0.45 : def.grip;
+  const top = car.offTrack ? def.topSpeed * 0.62 : def.topSpeed;
 
-  const grip = car.offTrack ? spec.grip * OFFTRACK.grip : spec.grip;
-  const speedAbs = Math.abs(car.speed);
-  // Steering authority grows with speed, then falls off at the very top so
-  // fast corners need a lift — the corner that rewards braking early.
-  const steerAuthority = grip * Math.min(speedAbs / 14, 1) * (1 - Math.max(0, speedAbs - spec.topSpeed * 0.82) / spec.topSpeed);
-  const handbrakeTurn = drive.handbrake ? 1.6 * spec.drift : 1;
-  car.angle += drive.steer * steerAuthority * handbrakeTurn * dt;
-  car.steerVis = drive.steer;
-
-  // Forward force, capped at the car's top speed; grass drags hard.
-  const drag = car.offTrack ? OFFTRACK.drag : 1;
-  if (drive.throttle > 0) {
-    const headroom = Math.max(0, 1 - car.speed / (spec.topSpeed * drag));
-    car.speed += drive.throttle * spec.accel * headroom * dt;
-  } else if (drive.throttle < 0) {
-    if (car.speed > 0.5) car.speed += drive.throttle * spec.brake * dt;
-    else car.speed = Math.max(car.speed + drive.throttle * spec.accel * 0.45 * dt, -12);
+  // Lengthwise: throttle, brakes, rolling drag, grass drag.
+  let accel = 0;
+  if (input.throttle > 0) accel += def.accel * input.throttle;
+  if (input.brake > 0) {
+    accel -= car.speed > 0.5 ? def.brake * input.brake : def.accel * 0.6 * input.brake;
   }
-  // Rolling drag and the handbrake's speed scrub (gentle, so a drift keeps
-  // its speed instead of stopping the car mid-corner).
-  car.speed -= car.speed * (car.offTrack ? 0.9 : 0.22) * dt;
-  if (drive.handbrake) car.speed -= car.speed * 0.3 * dt;
+  const drag = 0.1 + 0.005 * Math.abs(car.speed) + (car.offTrack ? 0.9 : 0);
+  accel -= drag * car.speed;
+  car.speed += accel * dt;
+  if (car.speed > top) car.speed = top;
+  if (car.speed < -14) car.speed = -14;
+  if (Math.abs(car.speed) < 0.05 && input.throttle === 0 && input.brake === 0) car.speed = 0;
 
-  // Slip: how far the velocity direction sits from the heading. Handbrake
-  // at speed throws the tail out; it decays as the car straightens.
-  const targetSlip = drive.handbrake && speedAbs > 12 ? drive.steer * 0.55 * spec.drift : 0;
-  car.slip += (targetSlip - car.slip) * Math.min(1, 6 * dt);
+  // Steering bites less the faster you go: corners reward braking early.
+  const speedFactor = 1 / (1 + Math.abs(car.speed) * 0.045);
+  const steerRate = input.steer * def.steer * speedFactor;
+  car.angle += steerRate * dt * (car.speed >= 0 ? 1 : -1) * Math.min(1, Math.abs(car.speed) / 6 + 0.15);
+  car.steerVis += (input.steer - car.steerVis) * Math.min(1, dt * 10);
 
-  const moveAngle = car.angle + car.slip;
-  car.x += Math.cos(moveAngle) * car.speed * dt;
-  car.y += Math.sin(moveAngle) * car.speed * dt;
+  // Sideways slide: grip kills it, handbrake feeds it.
+  const targetSlide = input.handbrake ? input.steer * Math.abs(car.speed) * 0.55 : 0;
+  const slideRate = input.handbrake ? 3.2 : 6 * grip + 2;
+  car.slide += (targetSlide - car.slide) * Math.min(1, slideRate * dt);
+  if (!input.handbrake) car.slide *= Math.max(0, 1 - (5 * grip + 1.5) * dt);
+  car.drifting = input.handbrake && Math.abs(car.speed) > 12 && Math.abs(car.slide) > 4;
+  car.smoke = car.drifting ? 1 : Math.max(0, car.smoke - dt * 2);
 
-  const drifted = drive.handbrake && speedAbs > 14 && Math.abs(car.slip) > 0.25;
-  return { drifted, scraped: car.offTrack && speedAbs > 18 };
+  const fx = Math.cos(car.angle);
+  const fy = Math.sin(car.angle);
+  const px = -fy;
+  const py = fx;
+  car.x += (fx * car.speed + px * car.slide) * dt;
+  car.y += (fy * car.speed + py * car.slide) * dt;
+
+  // Where the car is now, and how far forward it actually travelled.
+  const near = nearestS(track, car.x, car.y, car.sIndex);
+  car.sIndex = near.index;
+  car.distOff = near.dist;
+  car.offTrack = near.dist > TRACK_WIDTH / 2 + 6;
+  const hx = Math.cos(track.heading[near.index]);
+  const hy = Math.sin(track.heading[near.index]);
+  const ds = (car.x - ox) * hx + (car.y - oy) * hy;
+  // Ignore wild jumps (a teleport or a bad hint) instead of counting a lap.
+  if (Math.abs(ds) < 60) car.progress += ds;
 }
 
-/** Push two overlapping cars apart and trade a little speed: no ghosting. */
-export function collideCars(a, b) {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const d = Math.hypot(dx, dy);
-  const min = (a.spec.length + b.spec.length) / 2;
-  if (d === 0 || d >= min) return;
-  const push = (min - d) / 2;
-  const nx = dx / d;
-  const ny = dy / d;
-  a.x -= nx * push;
-  a.y -= ny * push;
-  b.x += nx * push;
-  b.y += ny * push;
-  const avg = (a.speed + b.speed) / 2;
-  a.speed = avg * 0.92;
-  b.speed = avg * 0.92;
-}
-
-/** Lap bookkeeping after a step: 'start' at the first crossing (lap 1 begins),
- * 'lap' when a lap closes, 'finish' when the last lap closes. */
-export function checkLap(car, track, lapsTotal) {
-  const lapLine = car.crossings * track.length;
-  if (car.progress >= lapLine) {
-    car.crossings += 1;
-    if (car.crossings === 1) return 'start';
-    car.lapsDone = car.crossings - 1;
-    return car.lapsDone >= lapsTotal ? 'finish' : 'lap';
+// Soft circle collisions: push apart and trade a little speed along
+// the impact normal. No car ever stops dead from a nudge.
+export function resolveCollisions(cars) {
+  const r = 17;
+  for (let i = 0; i < cars.length; i += 1) {
+    for (let j = i + 1; j < cars.length; j += 1) {
+      const a = cars[i];
+      const b = cars[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      if (d === 0 || d >= r * 2) continue;
+      const nx = dx / d;
+      const ny = dy / d;
+      const overlap = (r * 2 - d) / 2;
+      a.x -= nx * overlap;
+      a.y -= ny * overlap;
+      b.x += nx * overlap;
+      b.y += ny * overlap;
+      const rel = (b.speed - a.speed) * 0.25;
+      a.speed += rel * 0.5;
+      b.speed -= rel * 0.5;
+    }
   }
-  return null;
 }
-
-export { STEP };

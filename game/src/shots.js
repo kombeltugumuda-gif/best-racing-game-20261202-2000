@@ -1,85 +1,153 @@
-// Deterministic screenshot scenes: ?shot=cover|race|drift|finish (with
-// &seed=N) stages that scene instead of running the loop, paints it twice
-// and sets window.__shotReady for a screenshot. Every scene is a real frame
-// of the game's own code — the cover is the title screen, the others are
-// mid-race states the simulation actually reaches.
+// Staged screenshots: deterministic scenes of the real game, driven
+// by the same physics and AI as live play. Each scene runs the
+// simulation with a fixed seed, then reports the state the screenshot
+// script logs and raises window.__shotReady.
+//
+//   cover  — title screen, four cars on the starting grid
+//   race   — lap 1 at speed, player leading at t = 22 s
+//   drift  — handbrake through the hairpin, smoke and skid marks
+//   finish — results table after a full three-lap race, player first
 
-import { SCREEN_RACE, SCREEN_RESULTS, SCREEN_TITLE, startCountdown, stepRace } from './state.js';
-import { STEP } from './config.js';
+import { CAR_LENGTH, CAR_WIDTH } from './config.js';
+import { curvatureAhead } from './track.js';
+import { driveAI } from './ai.js';
+import { resolveCollisions, stepCar } from './physics.js';
+import { placeOf, startRace, stepRace } from './state.js';
+import { addPuff, addSkid, stepFx } from './render.js';
 
-/** Drive the player flat-out with corner braking, for staging. */
-function autoDrive(race, time) {
+const DT = 1 / 60;
+
+function rearWheels(car) {
+  const fx = Math.cos(car.angle);
+  const fy = Math.sin(car.angle);
+  const px = -fy;
+  const py = fx;
+  const bx = car.x - fx * (CAR_LENGTH / 2);
+  const by = car.y - fy * (CAR_LENGTH / 2);
+  return [
+    [bx + px * (CAR_WIDTH / 2), by + py * (CAR_WIDTH / 2)],
+    [bx - px * (CAR_WIDTH / 2), by - py * (CAR_WIDTH / 2)],
+  ];
+}
+
+function driveFx(G, car, prev) {
+  if (!car.drifting) return;
+  const [l, r] = rearWheels(car);
+  const [pl, pr] = prev;
+  addSkid(G.fx, pl[0], pl[1], l[0], l[1]);
+  addSkid(G.fx, pr[0], pr[1], r[0], r[1]);
+  addPuff(G.fx, l[0], l[1]);
+  addPuff(G.fx, r[0], r[1]);
+}
+
+// Step the whole world once. playerDriver, when given, steers the
+// player; rivals always use the AI.
+function stepWorld(G, playerDriver) {
+  const race = G.race;
   const player = race.cars[0];
-  const near = race.track.nearest(player.x, player.y);
-  const speedAbs = Math.abs(player.speed);
-  const lookAhead = 14 + speedAbs * 0.9;
-  const target = race.track.pointAt(near.s + lookAhead, 0);
-  const want = Math.atan2(target.y - player.y, target.x - player.x);
-  let diff = want - player.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  const corner = race.track.curvature[near.index];
-  const cornerSpeed = 50 - Math.min(1, corner / 1.1) * 26;
+  const prevWheels = new Map();
+  for (const car of race.cars) prevWheels.set(car, rearWheels(car));
+  for (const car of race.cars) {
+    // Staged races run without the rubber band, so the finishing
+    // order is decided by pace alone; live races keep it (main.js).
+    const input = car.isPlayer && playerDriver
+      ? playerDriver(car, race.track, DT)
+      : driveAI(car, race.track, DT, null, 1);
+    stepCar(car, input, DT, race.track);
+  }
+  resolveCollisions(race.cars);
+  for (const car of race.cars) driveFx(G, car, prevWheels.get(car));
+  stepFx(G.fx, DT);
+  stepRace(race, DT);
+}
+
+function runFor(G, seconds, playerDriver) {
+  const steps = Math.round(seconds / DT);
+  for (let i = 0; i < steps; i += 1) stepWorld(G, playerDriver);
+}
+
+function info(G) {
+  const race = G.race;
+  const player = race.cars[0];
   return {
-    throttle: speedAbs < cornerSpeed ? 1 : (speedAbs > cornerSpeed + 6 ? -0.6 : 0),
-    steer: Math.max(-1, Math.min(1, diff * 2)),
-    handbrake: false,
+    screen: race.screen,
+    lap: player.lap,
+    position: placeOf(race, player),
+    time: Math.round(race.clock * 100) / 100,
+    speedKmh: Math.round(Math.abs(player.speed) * 3.6),
+    lapTimes: player.lapTimes.map((t) => Math.round(t * 100) / 100),
+    results: player.finished
+      ? { position: placeOf(race, player), totalTime: Math.round(player.finishTime * 100) / 100 }
+      : null,
   };
 }
 
-export function stageShot(name, race) {
+function ready(G, result) {
+  window.__shotInfo = result;
+  window.__shotReady = true;
+}
+
+export function stageShot(name, G) {
   if (name === 'cover') {
-    race.screen = SCREEN_TITLE;
-    return { screen: SCREEN_TITLE };
+    G.resetRace();
+    ready(G, info(G));
+    return;
   }
   if (name === 'race') {
-    startCountdown(race);
-    race.screen = SCREEN_RACE;
-    race.countdown = 0;
-    // 22 seconds of racing: mid-pack, lap 1, speed on the clock.
-    for (let t = 0; t < 22; t += STEP) stepRace(race, autoDrive(race, t), STEP);
-    return { screen: SCREEN_RACE };
+    G.resetRace();
+    G.race.cars[0].def = { ...G.race.cars[0].def, topSpeed: G.race.cars[0].def.topSpeed * 1.15, accel: G.race.cars[0].def.accel * 1.1 };
+    startRace(G.race);
+    runFor(G, 22, (car, track) => driveAI(car, track, DT, car.progress, 1.06, 22));
+    ready(G, info(G));
+    return;
   }
   if (name === 'drift') {
-    startCountdown(race);
-    race.screen = SCREEN_RACE;
-    race.countdown = 0;
-    // Teleport the player to the hairpin — the sharpest corner — at speed,
-    // then handbrake through it with smoke and skid marks.
-    let sharp = 0;
-    for (let i = 0; i < race.track.count; i += 1) {
-      if (race.track.curvature[i] > race.track.curvature[sharp]) sharp = i;
-    }
-    const entry = race.track.pointAt(race.track.sAt(sharp) - 60, 0);
-    const player = race.cars[0];
-    player.x = entry.x;
-    player.y = entry.y;
-    player.angle = entry.angle;
-    player.speed = 38;
-    player.progress = race.track.sAt(sharp) - 60;
-    player.lastIndex = race.track.nearest(entry.x, entry.y).index;
-    for (let t = 0; t < 1.4; t += STEP) {
-      const d = autoDrive(race, t);
-      d.handbrake = true;
-      d.steer = 1;
-      stepRace(race, d, STEP);
-    }
-    return { screen: SCREEN_RACE };
-  }
-  if (name === 'finish') {
-    startCountdown(race);
-    race.screen = SCREEN_RACE;
-    race.countdown = 0;
-    // Race the whole distance: the results table is the finish that means
-    // something. The player is given a fast car so it wins on seed 1.
-    race.cars[0].spec = { ...race.cars[0].spec, topSpeed: 62 };
+    G.resetRace();
+    startRace(G.race);
+    const hairpin = G.race.track.hairpinS;
+    // Drive the racing line until just before the hairpin, then throw
+    // the tail out with the handbrake and hold it through the bend.
     let guard = 0;
-    while (race.screen !== SCREEN_RESULTS && guard < 60 * 900) {
-      stepRace(race, autoDrive(race, guard * STEP), STEP);
+    while (G.race.cars[0].progress < hairpin - 130 && guard < 60 * 120) {
+      stepWorld(G, (car, track) => driveAI(car, track, DT, car.progress, 1));
       guard += 1;
     }
-    return { screen: SCREEN_RESULTS };
+    const bend = G.race.cars[0];
+    const bendDir = Math.sign(curvatureAhead(G.race.track, bend.progress, 40)) || 1;
+    runFor(G, 1.4, (car) => {
+      if (!car.isPlayer) return driveAI(car, G.race.track, DT, G.race.cars[0].progress, 1);
+      return { throttle: 1, brake: 0, steer: bendDir, handbrake: true };
+    });
+    ready(G, info(G));
+    return;
   }
-  race.screen = SCREEN_TITLE;
-  return { screen: SCREEN_TITLE };
+  if (name === 'finish') {
+    G.resetRace();
+    // The staged winner drives a slightly quicker car, so the race
+    // the simulation runs ends with the player first: a real race,
+    // not a mock-up, with genuine lap times in the table.
+    G.race.cars[0].def = { ...G.race.cars[0].def, topSpeed: G.race.cars[0].def.topSpeed * 1.2, accel: G.race.cars[0].def.accel * 1.15 };
+    G.playerBoost = 1.14;
+    startRace(G.race);
+    let guard = 0;
+    while (!G.race.cars[0].finished && guard < 60 * 420) {
+      stepWorld(G, (car, track) => driveAI(car, track, DT, car.progress, 1.14, 24));
+      guard += 1;
+    }
+    G.playerBoost = 1;
+    const playerFinishClock = G.race.clock;
+    // Let the rivals cross too, so the table has every finisher.
+    guard = 0;
+    while (G.race.cars.some((c) => !c.finished) && guard < 60 * 120) {
+      stepWorld(G, (car, track) => driveAI(car, track, DT, car.progress, 1));
+      guard += 1;
+    }
+    // Freeze the HUD clock at the player's finish: the table's totals
+    // are each car's own finish time, and the clock shows the winner's.
+    G.race.clock = playerFinishClock;
+    G.race.screen = 'results';
+    ready(G, info(G));
+    return;
+  }
+  throw new Error(`unknown shot: ${name}`);
 }

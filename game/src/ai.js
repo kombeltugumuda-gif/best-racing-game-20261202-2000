@@ -1,52 +1,50 @@
-// Rival drivers. Each one chases a point ahead on the centreline, brakes
-// for the corner it can see coming, and holds its own racing line — then a
-// rubber band pulls the whole field back towards the player, so the race
-// stays close for all three laps instead of spreading out.
+// Rival drivers: follow the racing line, brake for the bend ahead,
+// and rubber-band so the field stays close for a whole race. The
+// same driver steers the player during staged screenshots.
 
-import { RUBBER_BAND, RUBBER_BAND_MAX } from './config.js';
+import { curvatureAhead, pointAt } from './track.js';
 
-/** Per-rival tuning: a little spread in skill so the field has character. */
-const SKILL = [0.97, 1.0, 0.94];
-
-export function createRivalDriver(index, random) {
-  return {
-    skill: SKILL[index % SKILL.length],
-    // Each rival holds a different line through the corners.
-    lateral: (random() - 0.5) * 10,
-    wobble: random() * Math.PI * 2,
-  };
+function angleDiff(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return d;
 }
 
-/**
- * Drive one rival for a step. Returns { throttle, steer, handbrake }.
- * `playerProgress` is the player's unwrapped progress, for the rubber band.
- */
-export function driveRival(driver, car, track, dt, playerProgress, time) {
-  const near = track.nearest(car.x, car.y);
-  const speedAbs = Math.abs(car.speed);
-  const lookAhead = 14 + speedAbs * 0.9;
-  const target = track.pointAt(near.s + lookAhead, driver.lateral);
-  // Steer towards the target point.
+// Drive one car for a step. boost multiplies the target speed and
+// aLat raises the cornering limit (the staged finish gives the
+// player a quicker car, not a shortcut).
+export function driveAI(car, track, dt, playerProgress, boost = 1, aLat = 18) {
+  const look = 22 + Math.abs(car.speed) * 0.55;
+  const target = pointAt(track, car.progress + look);
   const wantAngle = Math.atan2(target.y - car.y, target.x - car.x);
-  let diff = wantAngle - car.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  const steer = Math.max(-1, Math.min(1, diff * 2.2));
+  let steer = angleDiff(wantAngle, car.angle) * 1.9;
+  steer = Math.max(-1, Math.min(1, steer));
 
-  // Brake for the corner ahead: the sharper the turn, the slower the entry.
-  const corner = track.curvature[near.index];
-  const cornerSpeed = 50 - Math.min(1, corner / 1.1) * 26;
-  // Rubber band: a rival behind the player is a touch faster, one ahead a
-  // touch slower, capped so it never looks rigged.
-  const gap = playerProgress - car.progress;
-  const band = Math.max(-RUBBER_BAND_MAX, Math.min(RUBBER_BAND_MAX, gap * RUBBER_BAND));
-  const targetSpeed = Math.max(12, (cornerSpeed + band) * driver.skill);
-  // A little human wobble on the straights.
-  const wobble = Math.sin(time * 0.7 + driver.wobble) * 0.06;
-
-  return {
-    throttle: speedAbs < targetSpeed ? 1 : (speedAbs > targetSpeed + 6 ? -0.6 : 0),
-    steer: Math.max(-1, Math.min(1, steer + wobble)),
-    handbrake: false,
+  // Brake for the bend ahead: a bend of curvature k taken at speed v
+  // pulls v*v*k sideways, so the quickest safe speed is sqrt(aLat/k).
+  // Check both the bend just ahead and the one after it, and take
+  // the slower of the two, so braking starts before the corner.
+  const speedFor = (k) => {
+    const v = Math.sqrt(aLat / Math.max(0.0008, Math.abs(k)));
+    return Math.max(18, Math.min(car.def.topSpeed * 0.98, v));
   };
+  const bendNear = curvatureAhead(track, car.progress, 46);
+  const bendFar = curvatureAhead(track, car.progress, 110);
+  let targetSpeed = Math.min(speedFor(bendNear), speedFor(bendFar));
+  // A whisper of variation, so no two laps ever drive identically.
+  targetSpeed *= 1 + 0.012 * Math.sin(car.lap * 2.3 + car.progress * 0.0007);
+
+  // Rubber band: a rival dropped far behind finds pace, a runaway
+  // leader is reeled in, so nobody ever disappears up the road.
+  if (playerProgress !== null && !car.isPlayer) {
+    const gap = playerProgress - car.progress;
+    if (gap > 130) targetSpeed *= 1.10;
+    else if (gap < -170) targetSpeed *= 0.93;
+  }
+  targetSpeed *= boost;
+
+  const throttle = car.speed < targetSpeed ? 1 : 0;
+  const brake = car.speed > targetSpeed + 3 ? 1 : 0;
+  return { throttle, brake, steer, handbrake: false };
 }

@@ -1,10 +1,8 @@
-// The track: a closed Catmull-Rom spline through the control points,
-// sampled into a dense centreline with a length, a tangent and a normal at
-// every sample. Everything else — lap counting, off-track checks, the AI's
-// racing line, the minimap — reads from this one table.
+// Closed Catmull-Rom spline track: sample the centreline once, then
+// answer "where is distance s?" and "how far along am I?" for cars,
+// AI and the minimap. Distances are in world units (metres).
 
-/** Samples per spline segment: 720 samples makes the nearest-point scan cheap. */
-const SAMPLES_PER_SEGMENT = 45;
+const SAMPLES_PER_SPAN = 48;
 
 function catmullRom(p0, p1, p2, p3, t) {
   const t2 = t * t;
@@ -15,10 +13,8 @@ function catmullRom(p0, p1, p2, p3, t) {
   ];
 }
 
-export function createTrack(def) {
-  // Scale the control points down: the raw layout is a ~4 km lap; at 0.62
-  // a lap takes about 70 seconds, so a 3-lap race runs ~3.5 minutes.
-  const pts = def.points.map(([x, y]) => [x * 0.62, y * 0.62]);
+export function buildTrack(def, width) {
+  const pts = def.points;
   const n = pts.length;
   const samples = [];
   for (let i = 0; i < n; i += 1) {
@@ -26,130 +22,140 @@ export function createTrack(def) {
     const p1 = pts[i];
     const p2 = pts[(i + 1) % n];
     const p3 = pts[(i + 2) % n];
-    for (let s = 0; s < SAMPLES_PER_SEGMENT; s += 1) {
-      samples.push(catmullRom(p0, p1, p2, p3, s / SAMPLES_PER_SEGMENT));
+    for (let k = 0; k < SAMPLES_PER_SPAN; k += 1) {
+      samples.push(catmullRom(p0, p1, p2, p3, k / SAMPLES_PER_SPAN));
     }
   }
-  const count = samples.length;
-  const cum = new Float64Array(count + 1);
-  for (let i = 0; i < count; i += 1) {
+  // Cumulative length and per-sample heading; curvature flags the
+  // hairpin and the tight corners for kerbs and AI braking.
+  const cum = [0];
+  const heading = [];
+  const curve = [];
+  for (let i = 0; i < samples.length; i += 1) {
     const a = samples[i];
-    const b = samples[(i + 1) % count];
-    cum[i + 1] = cum[i] + Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const b = samples[(i + 1) % samples.length];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    cum.push(cum[i] + Math.hypot(dx, dy));
+    heading.push(Math.atan2(dy, dx));
   }
-  const length = cum[count];
-  // Tangents and normals, from neighbours, normalised.
-  const tx = new Float64Array(count);
-  const ty = new Float64Array(count);
-  const nx = new Float64Array(count);
-  const ny = new Float64Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const a = samples[(i - 1 + count) % count];
-    const b = samples[(i + 1) % count];
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    const d = Math.hypot(dx, dy) || 1;
-    dx /= d;
-    dy /= d;
-    tx[i] = dx;
-    ty[i] = dy;
-    nx[i] = -dy;
-    ny[i] = dx;
+  const total = cum[samples.length];
+  for (let i = 0; i < samples.length; i += 1) {
+    const prev = heading[(i - 1 + samples.length) % samples.length];
+    const next = heading[(i + 1) % samples.length];
+    let d = next - prev;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d < -Math.PI) d += 2 * Math.PI;
+    const seg = Math.max(1, cum[i + 1] - cum[i]);
+    curve.push(Math.abs(d) / seg);
   }
-  // Curvature ahead: how sharply the track turns in the next 60 m.
-  const curvature = new Float64Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const ahead = (i + 24) % count;
-    const dot = tx[i] * tx[ahead] + ty[i] * ty[ahead];
-    curvature[i] = Math.acos(Math.max(-1, Math.min(1, dot)));
+  // Tightest bend on the lap: the hairpin the drift shot stages at.
+  let hairpin = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    if (curve[i] > curve[hairpin]) hairpin = i;
   }
-
-  const halfWidth = def.width / 2;
-
-  /** World point at centreline distance `s` (wrapped) plus lateral offset `o`. */
-  function pointAt(s, o) {
-    const wrapped = ((s % length) + length) % length;
-    let lo = 0;
-    let hi = count;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (cum[mid + 1] < wrapped) lo = mid + 1;
-      else hi = mid;
-    }
-    const i = Math.min(lo, count - 1);
-    const segLen = cum[i + 1] - cum[i] || 1;
-    const f = (wrapped - cum[i]) / segLen;
-    const a = samples[i];
-    const b = samples[(i + 1) % count];
-    return {
-      x: (a[0] + (b[0] - a[0]) * f) + nx[i] * o,
-      y: (a[1] + (b[1] - a[1]) * f) + ny[i] * o,
-      angle: Math.atan2(ty[i], tx[i]),
-      index: i,
-    };
-  }
-
-  /** Nearest centreline sample to (x, y): index, distance along, lateral offset.
-   * Coarse scan every 8th sample, then refine around the best — the samples
-   * are ~6 m apart, so the true nearest is always inside the refined window. */
-  function nearest(x, y) {
-    let best = 0;
-    let bestD = Infinity;
-    for (let i = 0; i < count; i += 8) {
-      const dx = samples[i][0] - x;
-      const dy = samples[i][1] - y;
-      const d = dx * dx + dy * dy;
-      if (d < bestD) {
-        bestD = d;
-        best = i;
-      }
-    }
-    for (let k = -8; k <= 8; k += 1) {
-      const i = (best + k + count) % count;
-      const dx = samples[i][0] - x;
-      const dy = samples[i][1] - y;
-      const d = dx * dx + dy * dy;
-      if (d < bestD) {
-        bestD = d;
-        best = i;
-      }
-    }
-    const lx = x - samples[best][0];
-    const ly = y - samples[best][1];
-    return {
-      index: best,
-      s: cum[best],
-      lateral: lx * nx[best] + ly * ny[best],
-      dist: Math.sqrt(bestD),
-      onTrack: Math.abs(lx * nx[best] + ly * ny[best]) <= halfWidth,
-    };
-  }
-
-  // World bounds, for the title-screen overview and the camera clamp.
   let minX = Infinity;
-  let minY = Infinity;
   let maxX = -Infinity;
+  let minY = Infinity;
   let maxY = -Infinity;
-  for (const [x, y] of samples) {
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
+  for (const p of pts) {
+    minX = Math.min(minX, p[0]);
+    maxX = Math.max(maxX, p[0]);
+    minY = Math.min(minY, p[1]);
+    maxY = Math.max(maxY, p[1]);
   }
-
   return {
     def,
+    width,
     samples,
-    count,
-    length,
-    halfWidth,
-    curvature,
-    pointAt,
-    nearest,
-    /** Centreline distance of sample `i` (for staging scenes). */
-    sAt: (i) => cum[i],
-    bounds: { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY },
-    /** Start/finish line: sample 0, facing along the track. */
-    startAngle: Math.atan2(ty[0], tx[0]),
+    cum,
+    heading,
+    curve,
+    total,
+    hairpinS: cum[hairpin],
+    hairpinIndex: hairpin,
+    bounds: { minX, maxX, minY, maxY },
   };
+}
+
+function wrapS(track, s) {
+  let v = s % track.total;
+  if (v < 0) v += track.total;
+  return v;
+}
+
+// Point + heading at lap distance s (wraps around the loop).
+export function pointAt(track, s) {
+  const d = wrapS(track, s);
+  let lo = 0;
+  let hi = track.cum.length - 1;
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1;
+    if (track.cum[mid] <= d) lo = mid;
+    else hi = mid;
+  }
+  const i = lo % track.samples.length;
+  const segLen = Math.max(0.0001, track.cum[i + 1] - track.cum[i]);
+  const f = (d - track.cum[i]) / segLen;
+  const a = track.samples[i];
+  const b = track.samples[(i + 1) % track.samples.length];
+  return {
+    x: a[0] + (b[0] - a[0]) * f,
+    y: a[1] + (b[1] - a[1]) * f,
+    angle: track.heading[i],
+    index: i,
+  };
+}
+
+// Closest lap distance to a point, searching near a hint index and
+// falling back to a full scan when the hint has gone stale (a car
+// spun, teleported, or just started).
+export function nearestS(track, x, y, hint) {
+  const n = track.samples.length;
+  const dist2 = (i) => {
+    const p = track.samples[i];
+    const dx = p[0] - x;
+    const dy = p[1] - y;
+    return dx * dx + dy * dy;
+  };
+  let best = hint | 0;
+  let bestD = dist2(((best % n) + n) % n);
+  const scan = (from, to) => {
+    for (let k = from; k <= to; k += 1) {
+      const i = ((k % n) + n) % n;
+      const d = dist2(i);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+  };
+  scan(best - 80, best + 80);
+  if (bestD > 120 * 120) {
+    best = 0;
+    bestD = dist2(0);
+    scan(0, n - 1);
+  }
+  return { s: track.cum[best], index: best, dist: Math.sqrt(bestD) };
+}
+
+// Signed curvature a short way ahead, in radians per metre:
+// positive bends left, negative bends right. The AI brakes on it;
+// the renderer paints kerbs on it.
+export function curvatureAhead(track, s, ahead) {
+  const p = pointAt(track, s + ahead);
+  const i = p.index;
+  const n = track.samples.length;
+  const a = track.heading[(i - 2 + n) % n];
+  const b = track.heading[(i + 2) % n];
+  let d = b - a;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  // Arc length between the two heading samples: four sample spacings.
+  const i0 = (i - 2 + n) % n;
+  const i1 = (i + 2) % n;
+  let arc = track.cum[i1] - track.cum[i0];
+  if (arc <= 0) arc += track.total;
+  if (arc <= 0) arc = 25;
+  return d / arc;
 }
